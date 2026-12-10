@@ -93,7 +93,7 @@ public sealed class ReportPdfRendererTests
     }
 
     [Fact]
-    public void CalculateUnweightedPopulation_SumsPopulationBeforePresenceFactor()
+    public void CalculateBuildingPopulationTotals_ExcludesParkingFromBothTotals()
     {
         ReportBuildingFloorModel[] floors =
         [
@@ -101,9 +101,15 @@ public sealed class ReportPdfRendererTests
             new("2", 4.2, 4.2, "Офис", 100, 0.8, 80),
             new("3", 4.2, 8.4, "Офис", 100, 0.8, 80),
             new("P1", 4.2, -4.2, "Парковка", 50, 1.2, 60),
+            new("P2", 4.2, -8.4, "Паркинг", 40, 1.2, 48),
+            new("B2", 3.2, -11.6, "Кладовая", 25, 1.2, 30),
         ];
 
-        Assert.Equal(200, ReportPdfRenderer.CalculateUnweightedPopulation(floors));
+        (double population, double calculatedPopulation) =
+            ReportPdfRenderer.CalculateBuildingPopulationTotals(floors);
+
+        Assert.Equal(225, population);
+        Assert.Equal(190, calculatedPopulation);
     }
 
     [Theory]

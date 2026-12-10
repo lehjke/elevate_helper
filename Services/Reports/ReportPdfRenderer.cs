@@ -880,15 +880,16 @@ internal sealed class ReportPdfRenderer : IDisposable
         {
             double totalY = y + headerHeight + rowCount * rowHeight;
             double labelWidth = widths.Take(4).Sum();
+            (double population, double calculatedPopulation) = CalculateBuildingPopulationTotals(model.Building.Floors);
             DrawTableCell(graphics, PageLeft, totalY, labelWidth, rowHeight, "Итого",
                 SemiBold(7.3), Deep, XColors.White, XParagraphAlignment.Left, 7);
             DrawTableCell(graphics, PageLeft + labelWidth, totalY, widths[4], rowHeight,
-                Format(CalculateUnweightedPopulation(model.Building.Floors)), SemiBold(7.3), Deep,
+                Format(population), SemiBold(7.3), Deep,
                 XColors.White, XParagraphAlignment.Center, 4);
             DrawTableCell(graphics, PageLeft + labelWidth + widths[4], totalY, widths[5], rowHeight, "—",
                 Regular(7.3), Deep60, XColors.White, XParagraphAlignment.Center, 4);
             DrawTableCell(graphics, PageLeft + labelWidth + widths[4] + widths[5], totalY, widths[6], rowHeight,
-                Format(model.Building.CalculatedPopulation),
+                Format(calculatedPopulation),
                 SemiBold(7.3), Deep, XColors.White, XParagraphAlignment.Center, 4);
             return totalY + rowHeight;
         }
@@ -896,10 +897,33 @@ internal sealed class ReportPdfRenderer : IDisposable
         return y + headerHeight + rowCount * rowHeight;
     }
 
-    internal static double CalculateUnweightedPopulation(IReadOnlyList<ReportBuildingFloorModel> floors) =>
-        floors.Where(floor => !string.Equals(floor.Function, "Парковка", StringComparison.OrdinalIgnoreCase) &&
-                              double.IsFinite(floor.Population))
-            .Sum(floor => floor.Population);
+    internal static (double Population, double CalculatedPopulation) CalculateBuildingPopulationTotals(
+        IReadOnlyList<ReportBuildingFloorModel> floors)
+    {
+        double population = 0;
+        double calculatedPopulation = 0;
+
+        foreach (ReportBuildingFloorModel floor in floors)
+        {
+            if (string.Equals(floor.Function, "Парковка", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(floor.Function, "Паркинг", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (double.IsFinite(floor.Population))
+            {
+                population += floor.Population;
+            }
+
+            if (double.IsFinite(floor.CalculatedPopulation))
+            {
+                calculatedPopulation += floor.CalculatedPopulation;
+            }
+        }
+
+        return (population, calculatedPopulation);
+    }
 
     private void BuildTrafficPagePlans()
     {
