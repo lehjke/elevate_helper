@@ -476,24 +476,6 @@ public sealed class ElevateLauncherServiceTests
         Assert.False(actual);
     }
 
-    [Fact]
-    public void ProgressStallWatchdog_ResetsOnlyWhenObservableProgressChanges()
-    {
-        TimeSpan timeout = TimeSpan.FromMinutes(5);
-        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
-        ElevateLauncherService.ProgressStallWatchdog watchdog = new(timeout);
-        ElevateLauncherService.ProgressActivity initial = new(1, 0, 0, false);
-
-        watchdog.Observe(initial, startedAt);
-
-        Assert.False(watchdog.IsStalled(startedAt + timeout - TimeSpan.FromSeconds(1)));
-        Assert.True(watchdog.IsStalled(startedAt + timeout));
-
-        watchdog.Observe(initial with { CompletedCsvFiles = 1 }, startedAt + timeout);
-
-        Assert.False(watchdog.IsStalled(startedAt + timeout + TimeSpan.FromMinutes(4)));
-    }
-
     private sealed class LauncherTestWorkspace : IDisposable
     {
         public string RootPath { get; } = Path.Combine(

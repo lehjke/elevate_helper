@@ -31,12 +31,10 @@ public sealed class ElevateLauncherService : IElevateLauncherService
     private static readonly TimeSpan WindowMessageTimeout = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan MainWindowAppearTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan BatchStartTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan BatchProgressStallTimeout = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan CompletedOutputsSettleDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ProcessStopGracePeriod = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan ResultFileOpenRestartDelay = TimeSpan.FromSeconds(1);
     private const int MaxResultFileOpenRestarts = 3;
-    private const int MaxBatchStallRestarts = 1;
     private static readonly HashSet<string> ElevateProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "Elevate", "DispatchY", "DispatchZ",
@@ -339,7 +337,6 @@ public sealed class ElevateLauncherService : IElevateLauncherService
 
         ResultFileBaseline completionBaseline = CaptureResultFileBaseline(path, includeExistingResults);
         int resultFileOpenRestarts = 0;
-        int stallRestarts = 0;
 
         while (true)
         {
@@ -370,11 +367,6 @@ public sealed class ElevateLauncherService : IElevateLauncherService
                 }
 
                 resultFileOpenRestarts++;
-                await Task.Delay(ResultFileOpenRestartDelay, cancellationToken);
-            }
-            catch (ElevateBatchStalledException) when (stallRestarts < MaxBatchStallRestarts)
-            {
-                stallRestarts++;
                 await Task.Delay(ResultFileOpenRestartDelay, cancellationToken);
             }
         }
@@ -821,9 +813,7 @@ public sealed class ElevateLauncherService : IElevateLauncherService
         int observedMaximum = 0;
         int observedCompletedCsvFiles = 0;
         string? observedTitle = null;
-        bool hasStarted = true;
         DateTimeOffset? completedOutputsSince = null;
-        ProgressStallWatchdog watchdog = new(BatchProgressStallTimeout);
 
         while (true)
         {
@@ -833,21 +823,6 @@ public sealed class ElevateLauncherService : IElevateLauncherService
             ApplyProcessWindowVisibility(process.Id);
 
             ProgressObservation observation = ObserveProgress(process.Id, path, progressContext, resultBaseline);
-            hasStarted |= observation.HasStarted;
-            DateTimeOffset observedAt = DateTimeOffset.UtcNow;
-            watchdog.Observe(
-                new ProgressActivity(
-                    observation.HighestWindowNumber,
-                    observation.CompletedFiles,
-                    observation.CompletedCsvFiles,
-                    observation.HasBatchResults),
-                observedAt);
-            if (hasStarted && watchdog.IsStalled(observedAt))
-            {
-                throw new ElevateBatchStalledException(
-                    $"Elevate produced no observable progress for {BatchProgressStallTimeout.TotalMinutes:0} minutes.");
-            }
-
             observedMaximum = Math.Max(observedMaximum, observation.HighestWindowNumber);
             observedCompletedCsvFiles = Math.Max(observedCompletedCsvFiles, observation.CompletedCsvFiles);
 
@@ -869,8 +844,7 @@ public sealed class ElevateLauncherService : IElevateLauncherService
 
             ReportProgress(progress, progressContext, completed, source, observedTitle, isFinal: false);
 
-            bool outputsComplete = hasStarted &&
-                observation.HasBatchResults &&
+            bool outputsComplete = observation.HasBatchResults &&
                 observation.CompletedCsvFiles >= progressContext.Total;
 
             if (outputsComplete)
@@ -932,7 +906,6 @@ public sealed class ElevateLauncherService : IElevateLauncherService
             highestWindowTitle,
             activeDocumentTitle,
             designTitle,
-            completedFiles,
             completedCsvFiles,
             hasBatchResults,
             hasStarted);
@@ -1883,7 +1856,6 @@ public sealed class ElevateLauncherService : IElevateLauncherService
         string? HighestWindowTitle,
         string? ActiveDocumentTitle,
         string? DesignWindowTitle,
-        int CompletedFiles,
         int CompletedCsvFiles,
         bool HasBatchResults,
         bool HasStarted)
@@ -1893,54 +1865,6 @@ public sealed class ElevateLauncherService : IElevateLauncherService
     private sealed class ElevateResultFileOpenException : Exception
     {
     }
-
-    private sealed class ElevateBatchStalledException : Exception
-    {
-        public ElevateBatchStalledException(string message)
-            : base(message)
-        {
-        }
-    }
-
-    internal sealed class ProgressStallWatchdog
-    {
-        private readonly TimeSpan timeout;
-        private ProgressActivity? lastActivity;
-        private DateTimeOffset lastChangeAtUtc;
-
-        public ProgressStallWatchdog(TimeSpan timeout)
-        {
-            if (timeout <= TimeSpan.Zero)
-            {
-                throw new ArgumentOutOfRangeException(nameof(timeout));
-            }
-
-            this.timeout = timeout;
-        }
-
-        public void Observe(ProgressActivity activity, DateTimeOffset observedAtUtc)
-        {
-            if (lastActivity == activity)
-            {
-                return;
-            }
-
-            lastActivity = activity;
-            lastChangeAtUtc = observedAtUtc;
-        }
-
-        public bool IsStalled(DateTimeOffset observedAtUtc)
-        {
-            return lastActivity is not null &&
-                   observedAtUtc - lastChangeAtUtc >= timeout;
-        }
-    }
-
-    internal sealed record ProgressActivity(
-        int HighestWindowNumber,
-        int CompletedFiles,
-        int CompletedCsvFiles,
-        bool HasBatchResults);
 
     internal sealed record ResultFileBaseline(
         DateTimeOffset CapturedAtUtc,
