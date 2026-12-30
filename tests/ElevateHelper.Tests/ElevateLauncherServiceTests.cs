@@ -227,6 +227,9 @@ public sealed class ElevateLauncherServiceTests
 
     [Theory]
     [InlineData("Elevate", "Could not open results file. Try again?", true)]
+    [InlineData("Elevate", "Could not open temporary file to write results - please contact technical support.", true)]
+    [InlineData("Elevate", "COULD NOT OPEN TEMPORARY FILE\r\nTO WRITE RESULTS", true)]
+    [InlineData("Elevate", "Could not open temporary file to write project - please contact technical support.", false)]
     [InlineData("Elevate", "COULD NOT OPEN RESULTS FILE", true)]
     [InlineData("Elevate", "Could not open results file.\r\nTry again?", true)]
     [InlineData("Elevate", "Could not open results\r\nfile. Try again?", true)]

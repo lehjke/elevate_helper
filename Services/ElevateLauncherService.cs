@@ -1649,9 +1649,8 @@ public sealed class ElevateLauncherService : IElevateLauncherService
     internal static bool IsResultFileOpenErrorDialogText(string? title, IEnumerable<string> childTexts)
     {
         string searchText = BuildDialogSearchText(title, childTexts);
-        return searchText.Contains(
-            "could not open results file",
-            StringComparison.OrdinalIgnoreCase);
+        return searchText.Contains("could not open results file", StringComparison.OrdinalIgnoreCase) ||
+               searchText.Contains("could not open temporary file to write results", StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool IsSaveConfirmationDialogText(string? title, IEnumerable<string> childTexts)
