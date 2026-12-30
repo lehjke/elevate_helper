@@ -3109,6 +3109,9 @@ public sealed partial class MainPage : Page
                 ? RunMode.CheckFolder : RunMode.Normal;
         }
 
+        // A complete set may belong to an older project. Never resume it against changed inputs.
+        bool complete = state.Completed == state.Total && !state.CanResume;
+        if (startup && complete) return RunMode.Normal;
         string scenario = localizationService.FormatBuildingType(buildingType);
         if (buildingType == BuildingType.Office)
         {
@@ -3125,7 +3128,9 @@ public sealed partial class MainPage : Page
         ContentDialog dialog = new()
         {
             XamlRoot = XamlRoot,
-            Title = ru ? "Незавершённый расчёт" : "Unfinished calculation",
+            Title = complete
+                ? ru ? "Проверьте исходные данные" : "Check project inputs"
+                : ru ? "Незавершённый расчёт" : "Unfinished calculation",
             Content = $"{path}\n{scenario}\n\n{progress} {details}",
             PrimaryButtonText = state.CanResume ? (ru ? "Продолжить" : "Continue") : string.Empty,
             SecondaryButtonText = ru ? "Начать заново" : "Start over",

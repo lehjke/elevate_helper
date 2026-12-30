@@ -7,6 +7,38 @@ namespace ElevateHelper.Tests;
 
 public sealed class BatchRecoveryTests
 {
+    [Theory]
+    [InlineData(".csv", "", 4)]
+    [InlineData(".csv", "")]
+    [InlineData("_elvx.csv", "")]
+    [InlineData(".csv", ".elvx")]
+    [InlineData("_elvx.csv", ".elvx")]
+    public void CompleteOfficeBatch13_DoesNotPromptForRecovery(string suffix, string extension, int delay = 0)
+    {
+        using TestWorkspace workspace = new();
+        workspace.WriteManifest(BuildingType.Office, false, 13, DateTime.UtcNow.AddHours(-1));
+        string seed = workspace.CreateSampleElvx("Project01.elvx");
+        string folder = Directory.CreateDirectory(Path.Combine(workspace.Path, "morning")).FullName;
+        string[] stems = Enumerable.Range(1, 13).Select(i => $"Project{i:00}").ToArray();
+        foreach (string stem in stems)
+        {
+            File.Copy(seed, Path.Combine(folder, stem + ".elvx"));
+            File.WriteAllText(Path.Combine(folder, stem + suffix), "result");
+        }
+        File.WriteAllLines(Path.Combine(folder, "batch_results.csv"),
+            stems.Select(stem => $"{stem}{extension};.;10").Prepend("FileName;Folder;HC"));
+        if (delay > 0)
+        {
+            File.SetLastWriteTimeUtc(Path.Combine(folder, "Project13.elvx"),
+                File.GetLastWriteTimeUtc(Path.Combine(folder, "Project13" + suffix)).AddSeconds(delay));
+        }
+        ElevateScenarioStateService state = new();
+        state.Save(folder, state.CreateFingerprint(seed, "Project01.elvx", "Morning", 13),
+            stems.Select(stem => stem + ".elvx").ToList());
+
+        Assert.Null(CreateService().InspectIncompleteBatch(workspace.Path, BuildingType.Office, false));
+    }
+
     [Fact]
     public void InspectIncompleteBatch_CountsFreshResultsAcrossCompletedAndPartialOfficeScenarios()
     {

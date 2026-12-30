@@ -5,14 +5,17 @@ namespace ElevateHelper.Tests;
 
 public sealed class PartialBatchResumeTests
 {
-    [Fact]
-    public void Create_CopiesOnlyProjectsWithoutResults_AndCommitMergesBatchRows()
+    [Theory]
+    [InlineData(".csv", ".csv")]
+    [InlineData("_elvx.csv", "_elvx.csv")]
+    [InlineData(".csv", "_elvx.csv")]
+    public void Create_CopiesOnlyProjectsWithoutResults_AndCommitMergesBatchRows(string existingSuffix, string newSuffix)
     {
         using TestWorkspace workspace = new();
         string folder = workspace.Path;
         File.WriteAllText(Path.Combine(folder, "Tower 01.elvx"), "one");
         File.WriteAllText(Path.Combine(folder, "Tower 02.elvx"), "two");
-        File.WriteAllText(Path.Combine(folder, "Tower 01_elvx.csv"), "existing");
+        File.WriteAllText(Path.Combine(folder, "Tower 01" + existingSuffix), "existing");
         File.WriteAllText(Path.Combine(folder, "batch_results.csv"), "file;folder;hc\nTower 01.elvx;.;10\n");
         PartialBatchInspection inspection = PartialBatchResume.InspectIncompleteBatch(folder);
         using PartialBatchResumeSession resume = PartialBatchResume.Create(folder, inspection)!;
@@ -20,12 +23,13 @@ public sealed class PartialBatchResumeTests
         Assert.NotNull(resume);
         Assert.False(File.Exists(Path.Combine(resume.WorkingFolder, "Tower 01.elvx")));
         Assert.True(File.Exists(Path.Combine(resume.WorkingFolder, "Tower 02.elvx")));
-        File.WriteAllText(Path.Combine(resume.WorkingFolder, "Tower 02_elvx.csv"), "new result");
+        File.WriteAllText(Path.Combine(resume.WorkingFolder, "Tower 02" + newSuffix), "new result");
         File.WriteAllText(Path.Combine(resume.WorkingFolder, "batch_results.csv"), "file;folder;hc\nTower 02.elvx;.;20\n");
 
-        resume.CommitAvailableOutputs();
+        resume.CommitAvailableOutputs(requireComplete: true);
+        Assert.True(PartialBatchResume.InspectIncompleteBatch(folder).IsComplete);
 
-        Assert.True(File.Exists(Path.Combine(folder, "Tower 02_elvx.csv")));
+        Assert.True(File.Exists(Path.Combine(folder, "Tower 02" + newSuffix)));
         Assert.Equal(
             "file;folder;hc\nTower 01.elvx;.;10\nTower 02.elvx;.;20\n",
             File.ReadAllText(Path.Combine(folder, "batch_results.csv")).Replace("\r", string.Empty));

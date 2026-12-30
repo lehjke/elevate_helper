@@ -16,11 +16,7 @@ internal static class PartialBatchResume
         DateTime summaryWriteTime = summaryExists ? File.GetLastWriteTimeUtc(summaryPath) : DateTime.MinValue;
         if (!summaryExists)
         {
-            bool anyNonEmptyCsv = projects.Any(project =>
-            {
-                string csv = Path.Combine(folder, Path.GetFileNameWithoutExtension(project) + "_elvx.csv");
-                return File.Exists(csv) && new FileInfo(csv).Length > 0;
-            });
+            bool anyNonEmptyCsv = projects.Any(project => FindResultCsv(project, DateTime.MinValue) is not null);
             if (anyNonEmptyCsv)
                 return PartialBatchInspection.Refused("Есть результаты CSV, но отсутствует batch_results.csv для проверки их соответствия.");
             return new PartialBatchInspection(true, false, null, projects, projects, new Dictionary<string, string>(), string.Empty, ';', Encoding.UTF8);
@@ -46,25 +42,59 @@ internal static class PartialBatchResume
                 }
             }
 
+            // Archived batches can have a final ELVX write 2–4 seconds after the results.
+            // Only use this tolerance to identify a complete set, never to merge partial results.
+            bool fullSet = resultRows.Count == projects.Length;
             List<string> missing = [];
             Dictionary<string, string> validRows = new(StringComparer.OrdinalIgnoreCase);
             foreach (string project in projects)
             {
                 string stem = Path.GetFileNameWithoutExtension(project);
-                string csv = Path.Combine(folder, stem + "_elvx.csv");
                 DateTime projectWriteTime = File.GetLastWriteTimeUtc(project);
-                bool csvPresent = File.Exists(csv) && new FileInfo(csv).Length > 0 && File.GetLastWriteTimeUtc(csv) >= projectWriteTime;
+                bool csvPresent = FindResultCsv(project, projectWriteTime) is not null;
                 bool summaryPresent = resultRows.ContainsKey(stem) && summaryWriteTime >= projectWriteTime;
-                if (!csvPresent || !summaryPresent) missing.Add(project);
-                else validRows[stem] = resultRows[stem];
+                if (csvPresent && summaryPresent)
+                {
+                    validRows[stem] = resultRows[stem];
+                    continue;
+                }
+
+                missing.Add(project);
+                DateTime earliest = projectWriteTime.AddSeconds(-4);
+                fullSet &= resultRows.ContainsKey(stem) && summaryWriteTime >= earliest &&
+                    FindResultCsv(project, earliest) is not null;
             }
 
-            return new PartialBatchInspection(true, missing.Count == 0, null, projects, missing, validRows, lines[0], delimiter, encoding);
+            return new PartialBatchInspection(true, missing.Count == 0, null, projects, missing, validRows, lines[0], delimiter, encoding)
+            {
+                HasFullResultSet = fullSet,
+            };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException or ArgumentException)
         {
             return PartialBatchInspection.Refused($"Не удалось проверить результаты: {ex.Message}");
         }
+    }
+
+    // Elevate exports either <project>.csv or <project>_elvx.csv depending on the version.
+    internal static string? FindResultCsv(string project, DateTime minimumWriteTimeUtc)
+    {
+        string plain = Path.ChangeExtension(project, ".csv");
+        string extended = Path.ChangeExtension(project, null) + "_elvx.csv";
+        foreach (string path in new[] { plain, extended })
+        {
+            string name = Path.GetFileName(path);
+            if (name.Equals("batch_results.csv", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("floor_area.csv", StringComparison.OrdinalIgnoreCase)) continue;
+
+            FileInfo csv = new(path);
+            if (csv.Exists && csv.Length > 0 && csv.LastWriteTimeUtc >= minimumWriteTimeUtc)
+            {
+                return path;
+            }
+        }
+
+        return null;
     }
 
     public static PartialBatchResumeSession? Create(string folder, PartialBatchInspection inspection)
@@ -188,6 +218,8 @@ internal sealed record PartialBatchInspection(
     char Delimiter,
     Encoding Encoding)
 {
+    public bool HasFullResultSet { get; init; }
+
     public static PartialBatchInspection Refused(string reason) => new(false, false, reason, [], [], new Dictionary<string, string>(), string.Empty, ';', Encoding.UTF8);
 }
 
@@ -239,7 +271,10 @@ internal sealed class PartialBatchResumeSession : IDisposable
             string stem = Path.GetFileNameWithoutExtension(project);
             if (!staged.ExistingRows.TryGetValue(stem, out string? row)) continue;
             rows.Add(stem, RewriteStageFolder(row, inspection.Delimiter));
-            outputs.Add(stem + "_elvx.csv");
+            string stagedProject = Path.Combine(WorkingFolder, Path.GetFileName(project));
+            string csv = PartialBatchResume.FindResultCsv(stagedProject, File.GetLastWriteTimeUtc(stagedProject))
+                ?? throw new InvalidDataException($"Missing result for {stem}.");
+            outputs.Add(Path.GetFileName(csv));
             if (File.Exists(Path.Combine(WorkingFolder, stem + ".elvr"))) outputs.Add(stem + ".elvr");
         }
 

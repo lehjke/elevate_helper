@@ -207,21 +207,21 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         bool canResume = true;
         HashSet<string> tracked = GetTrackedGeneratedCopyFileNames(path);
         string[] seeds = GetElvxFiles(path).Where(name => !tracked.Contains(name)).ToArray();
-        if (seeds.Length != 1) return (0, total, false);
-        string seed = seeds[0];
-        string sourcePath = Path.Combine(path, seed);
+        bool fullSet = true;
 
         foreach (string scenarioPath in scenarioPaths)
         {
             if (!Directory.Exists(scenarioPath))
             {
+                fullSet = false;
                 canResume = false;
                 continue;
             }
 
             PartialBatchInspection batch = PartialBatchResume.InspectIncompleteBatch(scenarioPath);
             completed += batch.Projects.Count - batch.MissingProjects.Count;
-            if (!batch.CanResume || batch.Projects.Count != manifest.CopiesCount)
+            fullSet &= batch.HasFullResultSet && batch.Projects.Count == manifest.CopiesCount;
+            if (seeds.Length != 1 || !batch.CanResume || batch.Projects.Count != manifest.CopiesCount)
             {
                 canResume = false;
                 continue;
@@ -229,6 +229,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
 
             try
             {
+                string seed = seeds[0];
+                string sourcePath = Path.Combine(path, seed);
                 List<string> expected = BuildScenarioProjectFileNames(seed, manifest.CopiesCount);
                 HashSet<string> names = new(expected, StringComparer.OrdinalIgnoreCase);
                 if (!names.SetEquals(batch.Projects.Select(file => Path.GetFileName(file))))
@@ -257,7 +259,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
             }
         }
 
-        return completed == total && canResume ? null : (Math.Min(completed, total), total, canResume);
+        if (fullSet && canResume) return null;
+        return (fullSet ? total : Math.Min(completed, total), total, canResume);
     }
 
     private static bool CopiesMatchSource(string path, IReadOnlyList<string> expected)
@@ -980,9 +983,7 @@ public sealed class ElevateProcessingService : IElevateProcessingService
                 return false;
             }
 
-            string projectStem = Path.GetFileNameWithoutExtension(fileName);
-            string csvPath = Path.Combine(scenarioPath, $"{projectStem}_elvx.csv");
-            if (!IsNonEmptyFileAtLeastAsNewAs(csvPath, sourceWriteTimeUtc))
+            if (PartialBatchResume.FindResultCsv(projectPath, sourceWriteTimeUtc) is null)
             {
                 return false;
             }
