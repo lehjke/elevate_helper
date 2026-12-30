@@ -42,6 +42,7 @@
     <Compile Include="../../Services/ElevateIntegrationService.cs" Link="Source/Services/ElevateIntegrationService.cs" />
     <Compile Include="../../Services/IElevateLauncherService.cs" Link="Source/Services/IElevateLauncherService.cs" />
     <Compile Include="../../Services/ElevateLauncherService.cs" Link="Source/Services/ElevateLauncherService.cs" />
+    <Compile Include="../../Services/PartialBatchResume.cs" Link="Source/Services/PartialBatchResume.cs" />
     <Compile Include="../../Services/LiftGroupRulesService.cs" Link="Source/Services/LiftGroupRulesService.cs" />
     <Compile Include="../../Services/IElevateReportService.cs" Link="Source/Services/IElevateReportService.cs" />
     <Compile Include="../../Services/GeneratedReportPublisher.cs" Link="Source/Services/GeneratedReportPublisher.cs" />

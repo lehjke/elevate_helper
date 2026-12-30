@@ -199,7 +199,7 @@ public sealed class ElevateLauncherService : IElevateLauncherService
         IProgress<ElevateProgressInfo>? progress,
         CancellationToken cancellationToken = default)
     {
-        return LaunchAndSubmitPathAsync(path, progress, includeExistingResults: false, cancellationToken);
+        return LaunchAndSubmitPathAsync(path, progress, cancellationToken);
     }
 
     public Task LaunchExistingResidenceAsync(
@@ -308,20 +308,64 @@ public sealed class ElevateLauncherService : IElevateLauncherService
         bool includeExistingResults,
         CancellationToken cancellationToken)
     {
-        if (TryBuildProgressContext(path, out ProgressContext progressContext) &&
-            HasCompletedScenarioOutputs(path, progressContext))
+        cancellationToken.ThrowIfCancellationRequested();
+        ProgressContext context = BuildProgressContext(path);
+        PartialBatchInspection? inspection = includeExistingResults
+            ? PartialBatchResume.InspectIncompleteBatch(path)
+            : null;
+        if (inspection?.IsComplete ?? HasCompletedScenarioOutputs(path, context))
         {
-            ReportProgress(progress, progressContext, progressContext.Total, "csv", null, isFinal: true);
+            ReportProgress(progress, context, context.Total, "csv", null, isFinal: true);
             return;
         }
 
-        await LaunchAndSubmitPathAsync(path, progress, includeExistingResults, cancellationToken);
+        if (inspection is null || CountCompletedCsvFiles(path, context.ElvxBaseNames, baseline: null) == 0)
+        {
+            await LaunchAndSubmitPathAsync(path, progress, cancellationToken);
+            return;
+        }
+
+        using PartialBatchResumeSession session = PartialBatchResume.Create(path, inspection)
+            ?? throw new InvalidOperationException(inspection.RefusalReason ?? "Unable to safely resume this batch.");
+        int offset = context.Total - inspection.MissingProjects.Count;
+        try
+        {
+            await LaunchAndSubmitPathAsync(
+                session.WorkingFolder,
+                new ResumeProgress(progress, context, offset),
+                cancellationToken);
+        }
+        catch
+        {
+            // Preserve completed steps even when the user stops the resumed calculation.
+            try { session.CommitAvailableOutputs(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Debug.WriteLine(ex);
+            }
+
+            throw;
+        }
+
+        session.CommitAvailableOutputs(requireComplete: true);
+        ReportProgress(progress, context, context.Total, "csv", null, isFinal: true);
+    }
+
+    private sealed class ResumeProgress(
+        IProgress<ElevateProgressInfo>? progress,
+        ProgressContext original,
+        int offset) : IProgress<ElevateProgressInfo>
+    {
+        public void Report(ElevateProgressInfo update)
+        {
+            // Window numbers refer to original project suffixes, not positions in the reduced batch.
+            ReportProgress(progress, original, offset + update.Completed, update.Source, update.WindowTitle, isFinal: false);
+        }
     }
 
     private async Task LaunchAndSubmitPathAsync(
         string path,
         IProgress<ElevateProgressInfo>? progress,
-        bool includeExistingResults,
         CancellationToken cancellationToken)
     {
         ProgressContext progressContext = BuildProgressContext(path);
@@ -335,15 +379,13 @@ public sealed class ElevateLauncherService : IElevateLauncherService
                 integrationInfo.ExecutablePath);
         }
 
-        ResultFileBaseline completionBaseline = CaptureResultFileBaseline(path, includeExistingResults);
+        ResultFileBaseline completionBaseline = CaptureResultFileBaseline(path);
         int resultFileOpenRestarts = 0;
 
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ResultFileBaseline attemptStartBaseline = CaptureResultFileBaseline(
-                path,
-                includeExistingResults: false);
+            ResultFileBaseline attemptStartBaseline = CaptureResultFileBaseline(path);
 
             try
             {
@@ -835,7 +877,9 @@ public sealed class ElevateLauncherService : IElevateLauncherService
                 observedTitle = observation.ActiveDocumentTitle;
             }
 
-            int completed = Math.Clamp(Math.Max(observedMaximum, observedCompletedCsvFiles), 0, progressContext.Total);
+            int completed = progress is ResumeProgress
+                ? observedCompletedCsvFiles
+                : Math.Clamp(Math.Max(observedMaximum, observedCompletedCsvFiles), 0, progressContext.Total);
             string source = observedMaximum > 0
                 ? "window"
                 : observedCompletedCsvFiles > 0
@@ -1015,14 +1059,9 @@ public sealed class ElevateLauncherService : IElevateLauncherService
         return completed.Count;
     }
 
-    private static ResultFileBaseline CaptureResultFileBaseline(string path, bool includeExistingResults)
+    private static ResultFileBaseline CaptureResultFileBaseline(string path)
     {
         Dictionary<string, DateTime> existingFiles = new(StringComparer.OrdinalIgnoreCase);
-
-        if (includeExistingResults)
-        {
-            return new ResultFileBaseline(DateTimeOffset.UtcNow, existingFiles);
-        }
 
         foreach (string file in Directory.EnumerateFiles(path))
         {

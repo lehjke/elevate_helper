@@ -33,7 +33,14 @@ internal sealed class JobQueuePersistenceService
             string json = File.ReadAllText(queuePath);
             IReadOnlyList<PersistedJobSnapshot> snapshots =
                 JsonSerializer.Deserialize<List<PersistedJobSnapshot>>(json, JsonOptions) ?? [];
-            return snapshots;
+            return snapshots
+                .Where(snapshot => snapshot is not null &&
+                    !string.IsNullOrWhiteSpace(snapshot.Path) &&
+                    Path.IsPathFullyQualified(snapshot.Path) &&
+                    Enum.IsDefined(snapshot.BuildingType))
+                .GroupBy(snapshot => Path.TrimEndingDirectorySeparator(snapshot.Path), StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.MaxBy(snapshot => snapshot.SavedAtUtc)!)
+                .ToList();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
         {

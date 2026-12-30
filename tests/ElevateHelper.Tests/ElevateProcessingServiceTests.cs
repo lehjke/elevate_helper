@@ -709,6 +709,50 @@ public sealed class ElevateProcessingServiceTests
         Assert.Equal(System.IO.Path.Combine(workspace.Path, "Project02.elvx"), candidatePath);
     }
 
+    [Theory]
+    [InlineData(BuildingType.Hotel)]
+    [InlineData(BuildingType.Residence)]
+    public async Task Recovery_RepeatedFailureKeepsExistingResultsAndUsesOriginalCopyCount(BuildingType type)
+    {
+        using TestWorkspace workspace = new();
+        _ = workspace.CreateSampleElvx("Project01.elvx");
+        FakeLauncherService launcher = new() { ResidenceFailuresRemaining = 2 };
+        ElevateProcessingService service = new(launcher);
+        Assert.False((await service.RunAsync(3, workspace.Path, type, includeLunchPeak: true)).Success);
+        string csv = Path.Combine(workspace.Path, "Project01_elvx.csv");
+        File.WriteAllText(csv, "kept");
+        File.WriteAllText(Path.Combine(workspace.Path, "batch_results.csv"),
+            "file;folder;;;;;AWT;;;;ATTD\nProject01.elvx;.;x;x;x;x;17;x;x;x;69\n");
+
+        ElevateProcessingService nextSession = new(launcher);
+        Assert.Equal((1, 3, true), nextSession.InspectIncompleteBatch(workspace.Path, type, false));
+        ProcessingResult retry = await nextSession.RunExistingBatchAsync(workspace.Path, type, false, null, null);
+
+        Assert.False(retry.Success);
+        Assert.Single(launcher.ExistingResidenceCalls);
+        Assert.Equal((1, 3, true), nextSession.InspectIncompleteBatch(workspace.Path, type, false));
+        Assert.Equal("kept", File.ReadAllText(csv));
+    }
+
+    [Fact]
+    public async Task Recovery_ChangedSeedRequiresRestartAndUnrelatedOutputsSurvive()
+    {
+        using TestWorkspace workspace = new();
+        string seed = workspace.CreateSampleElvx("Project01.elvx");
+        ElevateProcessingService service = new(new FakeLauncherService { ResidenceFailuresRemaining = 1 });
+        Assert.False((await service.RunAsync(2, workspace.Path, BuildingType.Residence, false)).Success);
+        XDocument changed = XDocument.Load(seed);
+        changed.Root!.SetAttributeValue("Edited", true);
+        changed.Save(seed);
+        Assert.Equal((0, 2, false), service.InspectIncompleteBatch(workspace.Path, BuildingType.Residence, false));
+        string other = Path.Combine(workspace.Path, "Unrelated_elvx.csv");
+        File.WriteAllText(other, "keep");
+        ProcessingResult result = await service.RestartBatchAsync(
+            workspace.Path, BuildingType.Residence, false, null, null, CancellationToken.None);
+        Assert.True(result.Success, result.Message);
+        Assert.Equal("keep", File.ReadAllText(other));
+    }
+
     [Fact]
     public async Task RetryLastFailedRunAsync_RerunsLatestFailedManifest()
     {

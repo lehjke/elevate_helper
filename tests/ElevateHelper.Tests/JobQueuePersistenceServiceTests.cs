@@ -44,6 +44,37 @@ public sealed class JobQueuePersistenceServiceTests
         Assert.Single(service.LoadInterruptedJobs());
     }
 
+    [Fact]
+    public void LoadInterruptedJobs_RetainsNewestSettingsPerFolderAndSkipsInvalidEntries()
+    {
+        using PersistenceWorkspace workspace = new();
+        string queuePath = Path.Combine(workspace.RootPath, "active-jobs.json");
+        JobQueuePersistenceService service = new(queuePath);
+        PersistedJobSnapshot latest = CreateSnapshot(workspace.RootPath) with { Queued = true };
+        service.SaveActiveJobs([
+            latest,
+            latest with { Path = workspace.RootPath + Path.DirectorySeparatorChar,
+                SavedAtUtc = latest.SavedAtUtc.AddHours(-1), IncludeLunchPeak = false },
+            latest with { Path = "relative" },
+            latest with { Path = workspace.RootPath + "other", BuildingType = (BuildingType)99 },
+        ]);
+
+        Assert.Equal(latest, Assert.Single(new JobQueuePersistenceService(queuePath).LoadInterruptedJobs()));
+    }
+
+    [Fact]
+    public void LoadInterruptedJobs_ReadsLegacyQueueWithoutQueuedFlag()
+    {
+        using PersistenceWorkspace workspace = new();
+        string queuePath = Path.Combine(workspace.RootPath, "active-jobs.json");
+        File.WriteAllText(queuePath, System.Text.Json.JsonSerializer.Serialize(
+            new object?[] { null, new { Path = workspace.RootPath, BuildingType = 1 } }));
+
+        PersistedJobSnapshot job = Assert.Single(new JobQueuePersistenceService(queuePath).LoadInterruptedJobs());
+        Assert.Equal(BuildingType.Residence, job.BuildingType);
+        Assert.False(job.Queued);
+    }
+
     private static PersistedJobSnapshot CreateSnapshot(string path)
     {
         return new PersistedJobSnapshot(

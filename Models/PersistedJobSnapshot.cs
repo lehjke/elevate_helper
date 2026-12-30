@@ -6,4 +6,5 @@ internal sealed record PersistedJobSnapshot(
     bool IncludeLunchPeak,
     string? Title,
     string? ReportOutputRoot,
-    DateTimeOffset SavedAtUtc);
+    DateTimeOffset SavedAtUtc,
+    bool Queued = false);

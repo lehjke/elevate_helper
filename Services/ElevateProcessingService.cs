@@ -121,7 +121,7 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         return RunAsync(copiesCount, path, buildingType, includeLunchPeak, progress, progress, cancellationToken);
     }
 
-    public async Task<ProcessingResult> RunAsync(
+    public Task<ProcessingResult> RunAsync(
         int copiesCount,
         string path,
         BuildingType buildingType,
@@ -129,6 +129,26 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         IProgress<ElevateProgressInfo>? morningProgress,
         IProgress<ElevateProgressInfo>? lunchProgress,
         CancellationToken cancellationToken = default)
+    {
+        return RunPreparedBatchAsync(copiesCount, path, buildingType, includeLunchPeak,
+            morningProgress, lunchProgress, cancellationToken, forceRebuild: false);
+    }
+
+    internal Task<ProcessingResult> RestartBatchAsync(
+        string path, BuildingType buildingType, bool includeLunchPeak,
+        IProgress<ElevateProgressInfo>? morningProgress,
+        IProgress<ElevateProgressInfo>? lunchProgress,
+        CancellationToken cancellationToken)
+    {
+        return RunPreparedBatchAsync(GetDefaultCopies(buildingType), path, buildingType, includeLunchPeak,
+            morningProgress, lunchProgress, cancellationToken, forceRebuild: true);
+    }
+
+    private async Task<ProcessingResult> RunPreparedBatchAsync(
+        int copiesCount, string path, BuildingType buildingType, bool includeLunchPeak,
+        IProgress<ElevateProgressInfo>? morningProgress,
+        IProgress<ElevateProgressInfo>? lunchProgress,
+        CancellationToken cancellationToken, bool forceRebuild)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -149,8 +169,111 @@ public sealed class ElevateProcessingService : IElevateProcessingService
                 buildingType,
                 includeLunchPeak,
                 morningProgress,
-                lunchProgress),
+                lunchProgress,
+                forceRebuild),
             cancellationToken);
+    }
+
+    internal (int Completed, int Total, bool CanResume)? InspectIncompleteBatch(
+        string path,
+        BuildingType buildingType,
+        bool includeLunchPeak)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path) ||
+            buildingType is not (BuildingType.Office or BuildingType.Residence or BuildingType.Hotel))
+        {
+            return null;
+        }
+
+        ElevateRunManifest? manifest = runManifestService.GetLatest(path);
+        if (manifest is null ||
+            string.Equals(manifest.Status, ElevateRunManifestStatus.Completed, StringComparison.OrdinalIgnoreCase) ||
+            manifest.BuildingType != buildingType ||
+            (buildingType == BuildingType.Office && manifest.IncludeLunchPeak != includeLunchPeak) ||
+            manifest.CopiesCount < 1 ||
+            manifest.StartedAtUtc == default)
+        {
+            return null;
+        }
+
+        List<string> scenarioPaths = buildingType == BuildingType.Office
+            ? includeLunchPeak
+                ? [Path.Combine(path, "morning"), Path.Combine(path, "lunch")]
+                : [Path.Combine(path, "morning")]
+            : [path];
+        if (manifest.CopiesCount > int.MaxValue / scenarioPaths.Count) return null;
+        int total = manifest.CopiesCount * scenarioPaths.Count;
+        int completed = 0;
+        bool canResume = true;
+        HashSet<string> tracked = GetTrackedGeneratedCopyFileNames(path);
+        string[] seeds = GetElvxFiles(path).Where(name => !tracked.Contains(name)).ToArray();
+        if (seeds.Length != 1) return (0, total, false);
+        string seed = seeds[0];
+        string sourcePath = Path.Combine(path, seed);
+
+        foreach (string scenarioPath in scenarioPaths)
+        {
+            if (!Directory.Exists(scenarioPath))
+            {
+                canResume = false;
+                continue;
+            }
+
+            PartialBatchInspection batch = PartialBatchResume.InspectIncompleteBatch(scenarioPath);
+            completed += batch.Projects.Count - batch.MissingProjects.Count;
+            if (!batch.CanResume || batch.Projects.Count != manifest.CopiesCount)
+            {
+                canResume = false;
+                continue;
+            }
+
+            try
+            {
+                List<string> expected = BuildScenarioProjectFileNames(seed, manifest.CopiesCount);
+                HashSet<string> names = new(expected, StringComparer.OrdinalIgnoreCase);
+                if (!names.SetEquals(batch.Projects.Select(file => Path.GetFileName(file))))
+                {
+                    canResume = false;
+                    continue;
+                }
+
+                if (buildingType == BuildingType.Office)
+                {
+                    string peak = Path.GetFileName(scenarioPath) == "lunch" ? "Lunch" : "Morning";
+                    ElevateScenarioFingerprint fingerprint = scenarioStateService.CreateFingerprint(
+                        sourcePath, seed, peak, manifest.CopiesCount);
+                    canResume &= scenarioStateService.IsCurrent(scenarioPath, fingerprint) &&
+                        names.SetEquals(scenarioStateService.GetManagedFiles(scenarioPath));
+                }
+                else
+                {
+                    canResume &= tracked.SetEquals(expected.Skip(1)) && CopiesMatchSource(path, expected);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or
+                UnauthorizedAccessException or System.Xml.XmlException)
+            {
+                canResume = false;
+            }
+        }
+
+        return completed == total && canResume ? null : (Math.Min(completed, total), total, canResume);
+    }
+
+    private static bool CopiesMatchSource(string path, IReadOnlyList<string> expected)
+    {
+        // Residential and hotel runs only change the handling capacity in each generated copy.
+        XDocument source = LoadXml(Path.Combine(path, expected[0]));
+        for (int i = 1; i < expected.Count; i++)
+        {
+            SetHandlingCapacity(source, i + 1);
+            if (!XNode.DeepEquals(source.Root, LoadXml(Path.Combine(path, expected[i])).Root))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public Task<ProcessingResult> RetryLastFailedRunAsync(
@@ -364,7 +487,12 @@ public sealed class ElevateProcessingService : IElevateProcessingService
     public void ModifyHandlingCapacity(string xmlFilePath, int newCapacity)
     {
         XDocument xmlDocument = LoadXml(xmlFilePath);
+        SetHandlingCapacity(xmlDocument, newCapacity);
+        SaveXml(xmlDocument, xmlFilePath);
+    }
 
+    private static void SetHandlingCapacity(XDocument xmlDocument, int newCapacity)
+    {
         XElement? handlingCapacity = xmlDocument
             .Descendants("PassengerData")
             .Elements("Standard")
@@ -385,8 +513,6 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         {
             period.SetAttributeValue("TotalArrivalRate", newCapacity.ToString(CultureInfo.InvariantCulture));
         }
-
-        SaveXml(xmlDocument, xmlFilePath);
     }
 
     public void ModifyBuildingTypeOffice(string xmlFilePath, string peak)
@@ -609,7 +735,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         BuildingType buildingType,
         bool includeLunchPeak,
         IProgress<ElevateProgressInfo>? morningProgress,
-        IProgress<ElevateProgressInfo>? lunchProgress)
+        IProgress<ElevateProgressInfo>? lunchProgress,
+        bool forceRebuild)
     {
         return
         [
@@ -629,7 +756,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
                         includeLunchPeak,
                         morningProgress,
                         lunchProgress,
-                        cancellationToken);
+                        cancellationToken,
+                        forceRebuild);
                     return ElevateWorkflowStepResult.Completed();
                 }),
             new ElevateWorkflowStep(
@@ -675,7 +803,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         bool includeLunchPeak,
         IProgress<ElevateProgressInfo>? morningProgress,
         IProgress<ElevateProgressInfo>? lunchProgress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRebuild)
     {
         HashSet<string> trackedGeneratedCopies = GetTrackedGeneratedCopyFileNames(path);
         List<string> files = GetElvxFiles(path)
@@ -704,7 +833,7 @@ public sealed class ElevateProcessingService : IElevateProcessingService
             cancellationToken.ThrowIfCancellationRequested();
             ModifyBuildingTypeResidence(residenceBaseFilePath, buildingType);
             DeleteTrackedGeneratedCopies(path, trackedGeneratedCopies);
-            ClearGeneratedOutputs(path);
+            ClearGeneratedOutputs(path, trackedGeneratedCopies.Append(baseFileName).Concat(plannedCopyFileNames));
             List<string> generatedCopies = new();
 
             for (int copyOffset = 0; copyOffset < plannedCopyFileNames.Count; copyOffset++)
@@ -743,7 +872,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
             baseFileName,
             "Morning",
             copiesCount,
-            cancellationToken);
+            cancellationToken,
+            forceRebuild);
 
         if (includeLunchPeak)
         {
@@ -754,7 +884,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
                 baseFileName,
                 "Lunch",
                 copiesCount,
-                cancellationToken);
+                cancellationToken,
+                forceRebuild);
         }
 
         await launcherService.LaunchOfficeAsync(
@@ -771,7 +902,8 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         string baseFileName,
         string peak,
         int copiesCount,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRebuild)
     {
         ElevateScenarioFingerprint fingerprint = scenarioStateService.CreateFingerprint(
             sourceBaseFilePath,
@@ -781,13 +913,13 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         bool outputsComplete = ElevateLauncherService.HasCompletedScenarioOutputs(
             scenarioPath,
             copiesCount);
-        if (scenarioStateService.IsCurrent(scenarioPath, fingerprint) && outputsComplete)
+        if (!forceRebuild && scenarioStateService.IsCurrent(scenarioPath, fingerprint) && outputsComplete)
         {
             return;
         }
 
         List<string> managedFiles = BuildScenarioProjectFileNames(baseFileName, copiesCount);
-        if (!scenarioStateService.HasManifest(scenarioPath) &&
+        if (!forceRebuild && !scenarioStateService.HasManifest(scenarioPath) &&
             outputsComplete &&
             CanAdoptLegacyScenario(
                 sourceBaseFilePath,
@@ -969,15 +1101,6 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         scenarioStateService.DeleteManifest(path);
     }
 
-    private static bool IsGeneratedOutput(string fileName)
-    {
-        string extension = Path.GetExtension(fileName);
-        return fileName.Equals("batch_results.csv", StringComparison.OrdinalIgnoreCase) ||
-               fileName.Equals("floor_area.csv", StringComparison.OrdinalIgnoreCase) ||
-               extension.Equals(".elvr", StringComparison.OrdinalIgnoreCase) ||
-               fileName.EndsWith("_elvx.csv", StringComparison.OrdinalIgnoreCase);
-    }
-
     private static HashSet<string> GetTrackedGeneratedCopyFileNames(string path)
     {
         HashSet<string> fileNames = new(StringComparer.OrdinalIgnoreCase);
@@ -1017,15 +1140,19 @@ public sealed class ElevateProcessingService : IElevateProcessingService
         File.Delete(manifestPath);
     }
 
-    private static void ClearGeneratedOutputs(string path)
+    private static void ClearGeneratedOutputs(string path, IEnumerable<string> projectNames)
     {
+        HashSet<string> outputs = new(StringComparer.OrdinalIgnoreCase) { "batch_results.csv", "floor_area.csv" };
+        foreach (string name in projectNames)
+        {
+            string stem = Path.GetFileNameWithoutExtension(name);
+            outputs.Add($"{stem}_elvx.csv");
+            outputs.Add($"{stem}.elvr");
+        }
+
         foreach (string file in Directory.EnumerateFiles(path))
         {
-            string fileName = Path.GetFileName(file);
-            if (IsGeneratedOutput(fileName))
-            {
-                File.Delete(file);
-            }
+            if (outputs.Contains(Path.GetFileName(file))) File.Delete(file);
         }
     }
 

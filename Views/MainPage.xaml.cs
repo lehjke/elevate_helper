@@ -25,7 +25,7 @@ public sealed partial class MainPage : Page
     private readonly AppUpdateService updateService = new();
     private readonly IElevateProjectEditorService projectEditorService = new ElevateProjectEditorService();
     private readonly IElevateIntegrationService integrationService = new ElevateIntegrationService();
-    private readonly IElevateProcessingService processingService = new ElevateProcessingService();
+    private readonly ElevateProcessingService processingService = new();
     private readonly IElevateReportService reportService = new ElevateReportService();
     private readonly ElevateProjectBatchDiscoveryService projectBatchDiscoveryService = new();
     private readonly ElevateResultMetricsService resultMetricsService = new();
@@ -48,7 +48,8 @@ public sealed partial class MainPage : Page
     private ProjectInputMode projectInputMode = ProjectInputMode.Standard;
     private int nextJobId = 1;
     private int shutdownStarted;
-    private bool restoringInterruptedJobs;
+    private readonly Dictionary<string, PersistedJobSnapshot> pendingRecovery = new(StringComparer.OrdinalIgnoreCase);
+    private enum RunMode { CheckFolder, Normal, Resume, Restart, Cancel }
     private CancellationTokenSource? projectPathAnalysisSource;
     private int projectPathAnalysisGeneration;
     private ProjectPathAnalysis? lastProjectPathAnalysis;
@@ -85,7 +86,10 @@ public sealed partial class MainPage : Page
         UpdateModeButtons(BuildingType.Office);
         UpdateProjectInputModeVisibility();
         RefreshIntegrationStatus(showStatusMessage: true);
-        RestoreInterruptedJobs();
+        foreach (PersistedJobSnapshot snapshot in jobQueuePersistenceService.LoadInterruptedJobs())
+        {
+            pendingRecovery[NormalizeProcessingFolder(snapshot.Path)] = snapshot;
+        }
         RefreshJobsSummary();
 
         Loaded += OnMainPageLoaded;
@@ -278,7 +282,11 @@ public sealed partial class MainPage : Page
         }
 
         updateCheckStarted = true;
-        await CheckForApplicationUpdateAsync();
+        await RestoreInterruptedJobsAsync();
+        if (!applicationLifetimeSource.IsCancellationRequested)
+        {
+            await CheckForApplicationUpdateAsync();
+        }
     }
 
     private async Task CheckForApplicationUpdateAsync()
@@ -1039,7 +1047,7 @@ public sealed partial class MainPage : Page
             folderLease!,
             job.AutoGenerateReport,
             job.ReportOutputRoot,
-            rerunExistingBatch: true));
+            mode: RunMode.Resume));
     }
 
     private void OnRetryScenarioButtonClick(object sender, RoutedEventArgs e)
@@ -2264,7 +2272,9 @@ public sealed partial class MainPage : Page
         return value.ToString("0.###", localizationService.CurrentCulture);
     }
 
-    private void StartProcessingJob(string path, BuildingType buildingType, bool includeLunchPeak)
+    private void StartProcessingJob(
+        string path, BuildingType buildingType, bool includeLunchPeak,
+        RunMode mode = RunMode.CheckFolder, PersistedJobSnapshot? snapshot = null)
     {
         if (Volatile.Read(ref terminateAllElevateProcessesActive) != 0) return;
         string normalizedPath = NormalizeProcessingFolder(path);
@@ -2287,7 +2297,9 @@ public sealed partial class MainPage : Page
                 normalizedPath,
                 buildingType,
                 includeLunchPeak,
-                leaseOwnerId: leaseOwnerId);
+                snapshot?.Title,
+                snapshot?.ReportOutputRoot,
+                leaseOwnerId);
         }
         catch
         {
@@ -2300,7 +2312,10 @@ public sealed partial class MainPage : Page
             normalizedPath,
             buildingType,
             includeLunchPeak,
-            folderLease!));
+            folderLease!,
+            job.AutoGenerateReport,
+            job.ReportOutputRoot,
+            mode));
     }
 
     private void StartProjectBatchJobs(
@@ -2448,7 +2463,7 @@ public sealed partial class MainPage : Page
         IDisposable folderLease,
         bool autoGenerateReport = false,
         string? reportOutputRoot = null,
-        bool rerunExistingBatch = false,
+        RunMode mode = RunMode.CheckFolder,
         CancellationTokenSource? sharedStopSource = null)
     {
         bool ownsStopSource = sharedStopSource is null;
@@ -2466,10 +2481,21 @@ public sealed partial class MainPage : Page
 
         try
         {
+            if (mode == RunMode.CheckFolder)
+            {
+                mode = await ChooseRunModeAsync(path, buildingType, includeLunchPeak, stopSource.Token);
+                if (mode == RunMode.Cancel)
+                {
+                    job.MarkStopped(localizationService);
+                    return;
+                }
+            }
+
+            stopSource.Token.ThrowIfCancellationRequested();
             job.MarkRunning(localizationService);
-            ProcessingResult result = rerunExistingBatch
-                ? await InvokeExistingBatchAsync(job, path, buildingType, includeLunchPeak, stopSource.Token)
-                : await InvokeProcessingAsync(job, path, buildingType, includeLunchPeak, stopSource.Token);
+            RefreshJobsSummary();
+            ProcessingResult result = await InvokeProcessingAsync(
+                job, path, buildingType, includeLunchPeak, mode, stopSource.Token);
             primaryRunCompleted = true;
             job.MarkPrimaryRunFinished();
             if (job.StopRequested)
@@ -2757,46 +2783,29 @@ public sealed partial class MainPage : Page
         SetStatus(message, InfoBarSeverity.Error);
     }
 
-    private async Task<ProcessingResult> InvokeProcessingAsync(
+    private Task<ProcessingResult> InvokeProcessingAsync(
         JobProgressViewModel job,
         string path,
         BuildingType buildingType,
         bool includeLunchPeak,
+        RunMode mode,
         CancellationToken cancellationToken)
     {
-        Progress<ElevateProgressInfo> morningProgress = new(update => HandleProgressUpdate(job, update));
-        Progress<ElevateProgressInfo>? lunchProgress = buildingType == BuildingType.Office && includeLunchPeak
+        Progress<ElevateProgressInfo> morning = new(update => HandleProgressUpdate(job, update));
+        Progress<ElevateProgressInfo>? lunch = buildingType == BuildingType.Office && includeLunchPeak
             ? new Progress<ElevateProgressInfo>(update => HandleProgressUpdate(job, update))
             : null;
 
-        return await processingService.RunAsync(
-            path,
-            buildingType,
-            includeLunchPeak,
-            morningProgress,
-            lunchProgress,
-            cancellationToken);
-    }
-
-    private async Task<ProcessingResult> InvokeExistingBatchAsync(
-        JobProgressViewModel job,
-        string path,
-        BuildingType buildingType,
-        bool includeLunchPeak,
-        CancellationToken cancellationToken)
-    {
-        Progress<ElevateProgressInfo> morningProgress = new(update => HandleProgressUpdate(job, update));
-        Progress<ElevateProgressInfo>? lunchProgress = buildingType == BuildingType.Office && includeLunchPeak
-            ? new Progress<ElevateProgressInfo>(update => HandleProgressUpdate(job, update))
-            : null;
-
-        return await processingService.RunExistingBatchAsync(
-            path,
-            buildingType,
-            includeLunchPeak,
-            morningProgress,
-            lunchProgress,
-            cancellationToken);
+        return mode switch
+        {
+            RunMode.Resume => processingService.RunExistingBatchAsync(
+                path, buildingType, includeLunchPeak, morning, lunch, cancellationToken),
+            RunMode.Restart => processingService.RestartBatchAsync(
+                path, buildingType, includeLunchPeak, morning, lunch, cancellationToken),
+            RunMode.Normal => processingService.RunAsync(
+                path, buildingType, includeLunchPeak, morning, lunch, cancellationToken),
+            _ => throw new InvalidOperationException("The calculation mode was not selected."),
+        };
     }
 
     private void HandleProgressUpdate(JobProgressViewModel job, ElevateProgressInfo update)
@@ -3028,54 +3037,110 @@ public sealed partial class MainPage : Page
         bool hasJobs = Jobs.Count > 0;
         JobsItemsControl.Visibility = hasJobs ? Visibility.Visible : Visibility.Collapsed;
         EmptyQueueBorder.Visibility = hasJobs ? Visibility.Collapsed : Visibility.Visible;
-        if (!restoringInterruptedJobs)
-        {
-            jobQueuePersistenceService.SaveActiveJobs(
-                Jobs
-                    .Where(job => !job.IsFinished)
-                    .Select(job => job.CreatePersistenceSnapshot()));
-        }
+        jobQueuePersistenceService.SaveActiveJobs(pendingRecovery.Values.Concat(
+            Jobs.GroupBy(job => job.JobPath, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.MaxBy(job => job.SequenceNumber)!)
+                .Where(job => !job.IsFinished || job.WasStoppedEarly || job.CanRetry)
+                .Select(job => job.CreatePersistenceSnapshot())));
     }
 
-    private void RestoreInterruptedJobs()
+    private async Task RestoreInterruptedJobsAsync()
     {
-        IReadOnlyList<PersistedJobSnapshot> interruptedJobs =
-            jobQueuePersistenceService.LoadInterruptedJobs();
-        restoringInterruptedJobs = true;
-        try
+        CancellationToken token = applicationLifetimeSource.Token;
+        foreach ((string path, PersistedJobSnapshot snapshot) in pendingRecovery.ToArray())
         {
-            foreach (PersistedJobSnapshot snapshot in interruptedJobs)
+            try
             {
-                if (string.IsNullOrWhiteSpace(snapshot.Path))
+                token.ThrowIfCancellationRequested();
+                if (!await Task.Run(() => Directory.Exists(path), token) || !pendingRecovery.ContainsKey(path))
                 {
                     continue;
                 }
 
-                JobProgressViewModel job = CreateJob(
-                    snapshot.Path,
-                    snapshot.BuildingType,
-                    snapshot.IncludeLunchPeak,
-                    snapshot.Title,
-                    snapshot.ReportOutputRoot);
-                bool pathExists = Directory.Exists(snapshot.Path);
-                string interruptionMessage = pathExists
-                    ? "The previous application session ended before this task completed. The calculation can be retried."
-                    : "The previous session ended before this task completed, and its working folder is currently unavailable.";
-                string russianInterruptionMessage = pathExists
-                    ? "Предыдущий сеанс приложения завершился до окончания задачи. Расчет можно повторить."
-                    : "Предыдущий сеанс завершился до окончания задачи, а рабочая папка сейчас недоступна.";
-                job.MarkFailed(
-                    interruptionMessage,
-                    localizationService,
-                    russianInterruptionMessage);
-            }
+                RunMode mode = await ChooseRunModeAsync(
+                    path, snapshot.BuildingType, snapshot.IncludeLunchPeak, token, startup: true);
+                token.ThrowIfCancellationRequested();
+                if (!pendingRecovery.ContainsKey(path)) continue;
+                if (mode == RunMode.Normal)
+                {
+                    pendingRecovery.Remove(path);
+                    continue;
+                }
 
-            jobQueuePersistenceService.ClearInterruptedJobs();
+                if (mode != RunMode.Cancel && TryEnsureIntegrationForLaunch() && TryEnsureEditorReadyForRun())
+                {
+                    StartProcessingJob(path, snapshot.BuildingType, snapshot.IncludeLunchPeak, mode, snapshot);
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                SetStatus(BuildExceptionMessage(ex), InfoBarSeverity.Error);
+            }
         }
-        finally
+
+        RefreshJobsSummary();
+    }
+
+    private async Task<RunMode> ChooseRunModeAsync(
+        string path, BuildingType buildingType, bool includeLunchPeak, CancellationToken token, bool startup = false)
+    {
+        var inspection = await Task.Run(
+            () => processingService.InspectIncompleteBatch(path, buildingType, includeLunchPeak), token);
+        token.ThrowIfCancellationRequested();
+        bool ru = localizationService.CurrentLanguage == AppLanguage.Russian;
+        if (startup && !pendingRecovery.ContainsKey(path)) return RunMode.Cancel;
+        if (inspection is not { } state)
         {
-            restoringInterruptedJobs = false;
+            if (!startup || !pendingRecovery[path].Queued) return RunMode.Normal;
+            ContentDialog queuedDialog = new()
+            {
+                XamlRoot = XamlRoot,
+                Title = ru ? "Запустить расчёт из очереди?" : "Start queued calculation?",
+                Content = path,
+                PrimaryButtonText = ru ? "Запустить" : "Start",
+                CloseButtonText = ru ? "Пропустить" : "Skip",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            return await ShowCoordinatedDialogAsync(queuedDialog, token) == ContentDialogResult.Primary
+                ? RunMode.CheckFolder : RunMode.Normal;
         }
+
+        string scenario = localizationService.FormatBuildingType(buildingType);
+        if (buildingType == BuildingType.Office)
+        {
+            scenario += " · " + GetProjectBatchScenarioText(buildingType, includeLunchPeak);
+        }
+        string progress = ru
+            ? $"Готово {state.Completed} из {state.Total}."
+            : $"{state.Completed} of {state.Total} completed.";
+        string details = state.CanResume
+            ? ru ? "При продолжении готовые результаты сохранятся. Если начать заново, они будут заменены."
+                 : "Continue to keep completed results. Starting over replaces them."
+            : ru ? "Продолжить с этими файлами нельзя. Можно пересчитать всё заново."
+                 : "These files cannot be resumed. You can recalculate everything.";
+        ContentDialog dialog = new()
+        {
+            XamlRoot = XamlRoot,
+            Title = ru ? "Незавершённый расчёт" : "Unfinished calculation",
+            Content = $"{path}\n{scenario}\n\n{progress} {details}",
+            PrimaryButtonText = state.CanResume ? (ru ? "Продолжить" : "Continue") : string.Empty,
+            SecondaryButtonText = ru ? "Начать заново" : "Start over",
+            CloseButtonText = startup ? (ru ? "Позже" : "Later") : (ru ? "Отмена" : "Cancel"),
+            DefaultButton = state.CanResume ? ContentDialogButton.Primary : ContentDialogButton.Close,
+        };
+
+        ContentDialogResult result = await ShowCoordinatedDialogAsync(dialog, token);
+        token.ThrowIfCancellationRequested();
+        return result switch
+        {
+            ContentDialogResult.Primary when state.CanResume => RunMode.Resume,
+            ContentDialogResult.Secondary => RunMode.Restart,
+            _ => RunMode.Cancel,
+        };
     }
 
     private void SortJobs()
@@ -3631,6 +3696,7 @@ public sealed partial class MainPage : Page
             title,
             reportOutputRoot,
             leaseOwnerId);
+        pendingRecovery.Remove(path);
         if (string.IsNullOrWhiteSpace(title))
         {
             Jobs.Insert(0, job);
@@ -3915,6 +3981,8 @@ public sealed partial class MainPage : Page
             }
         }
 
+        internal int SequenceNumber => jobId;
+
         public string JobPath => path;
 
         public string LeaseOwnerId => leaseOwnerId;
@@ -3943,7 +4011,8 @@ public sealed partial class MainPage : Page
                 includeLunchPeak,
                 customTitle,
                 reportOutputRoot,
-                createdAtUtc);
+                createdAtUtc,
+                IsQueued);
         }
 
         public bool PrintsMultipleReports => buildingType == BuildingType.Office && includeLunchPeak;
